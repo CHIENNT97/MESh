@@ -6,7 +6,7 @@
 
 set -e
 
-REPO="${REPO:-YOUR_USERNAME/luci-app-wifimesh}"
+REPO="${REPO:-CHIENNT97/MESh}"
 BRANCH="${BRANCH:-main}"
 VERSION="2.1.1-1"
 IPK_NAME="luci-app-wifimesh_${VERSION}_all.ipk"
@@ -59,8 +59,10 @@ if [ -f "./${IPK_NAME}" ]; then
 	CLEAN_TMP=1
 else
 	case "$REPO" in
-		YOUR_USERNAME/*)
-			fail "Set REPO=<github-user>/<repo-name>, e.g.: REPO=myname/luci-app-wifimesh sh install.sh"
+		""|*/*)
+			;;
+		*)
+			fail "Invalid REPO format. Expected <github-user>/<repo-name>, e.g.: REPO=CHIENNT97/MESh sh install.sh"
 			;;
 	esac
 	URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/${IPK_NAME}"

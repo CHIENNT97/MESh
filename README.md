@@ -11,20 +11,20 @@
 
 ## Cách 1: Cài trực tiếp qua SSH trên modem (từ GitHub)
 
-SSH vào modem (`ssh root@192.168.6.1`) rồi chạy lệnh (thay `<USER>/<REPO>` bằng repo GitHub của bạn):
+SSH vào modem (`ssh root@192.168.6.1`) rồi chạy 1 dòng lệnh:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/<USER>/<REPO>/main/install.sh | REPO=<USER>/<REPO> sh
+curl -fsSL https://raw.githubusercontent.com/CHIENNT97/MESh/main/install.sh | sh
 ```
 
 Hoặc dùng `wget`:
 ```sh
-wget -qO- https://raw.githubusercontent.com/<USER>/<REPO>/main/install.sh | REPO=<USER>/<REPO> sh
+wget -qO- https://raw.githubusercontent.com/CHIENNT97/MESh/main/install.sh | sh
 ```
 
 Gỡ cài đặt:
 ```sh
-curl -fsSL https://raw.githubusercontent.com/<USER>/<REPO>/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/CHIENNT97/MESh/main/install.sh | sh -s -- --uninstall
 ```
 
 ---
@@ -49,7 +49,7 @@ Repo đã có sẵn [`Makefile`](Makefile) chuẩn OpenWrt (`BuildPackage`). B�
 ### A. Thêm vào `feeds.conf.default` (khuyên dùng cho GitHub Actions / SDK)
 Thêm dòng sau vào `feeds.conf.default` của cây build OpenWrt/ImmortalWrt:
 ```text
-src-git wifimesh https://github.com/<USER>/<REPO>.git;main
+src-git wifimesh https://github.com/CHIENNT97/MESh.git;main
 ```
 Sau đó cập nhật feed và bật gói:
 ```sh
@@ -61,7 +61,7 @@ make defconfig
 
 ### B. Clone thẳng vào thư mục `package/`
 ```sh
-git clone --depth 1 https://github.com/<USER>/<REPO>.git package/luci-app-wifimesh
+git clone --depth 1 https://github.com/CHIENNT97/MESh.git package/luci-app-wifimesh
 make menuconfig   # LuCI -> 3. Applications -> <*> luci-app-wifimesh
 make package/luci-app-wifimesh/compile V=s
 ```
@@ -70,8 +70,6 @@ make package/luci-app-wifimesh/compile V=s
 
 ## Đẩy mã nguồn lên GitHub
 
-Tạo repo trống trên GitHub (ví dụ `luci-app-wifimesh`), rồi chạy tại thư mục này:
 ```powershell
-git remote add origin https://github.com/<USER>/luci-app-wifimesh.git
 git push -u origin main
 ```
