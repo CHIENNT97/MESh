@@ -1,0 +1,6 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+/etc/init.d/wifimesh stop >/dev/null 2>&1
+/etc/init.d/wifimesh disable >/dev/null 2>&1
+rm -f /tmp/wifimesh_state.json /tmp/wifimesh_state.json.tmp
+exit 0

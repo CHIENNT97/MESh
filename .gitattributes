@@ -1,0 +1,14 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.uc text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+Makefile text eol=lf
+src/etc/** text eol=lf
+src/usr/** text eol=lf
+pkg/* text eol=lf
+*.ps1 text eol=crlf
+*.ipk binary

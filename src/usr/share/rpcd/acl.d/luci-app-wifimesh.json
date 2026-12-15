@@ -1,0 +1,18 @@
+{
+	"luci-app-wifimesh": {
+		"description": "Grant UCI and UBUS access for luci-app-wifimesh",
+		"read": {
+			"ubus": {
+				"luci.wifimesh": [ "getStatus", "scanWifi", "getScanResult", "getLogs" ],
+				"iwinfo": [ "devices", "info", "assoclist", "scan" ]
+			},
+			"uci": [ "wifimesh", "wireless" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.wifimesh": [ "startScan", "connectWirelessMesh", "quickSetupController", "quickSetupAgentWired", "applyConfig", "syncAllNodes", "nodeAction", "kickClient", "restartService" ]
+			},
+			"uci": [ "wifimesh", "wireless" ]
+		}
+	}
+}

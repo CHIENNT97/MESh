@@ -1,0 +1,166 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { readfile, writefile, rename, unlink, access } from 'fs';
+import * as uci from 'uci';
+import * as drv from '/usr/lib/wifimesh/driver.uc';
+import * as proto from '/usr/lib/wifimesh/proto.uc';
+
+const SCAN_FILE = '/tmp/wifimesh_scan.json';
+const SCAN_TMP  = '/tmp/wifimesh_scan.json.tmp';
+const LOCK_FILE = '/tmp/wifimesh_scan.lock';
+const STATE_FILE = '/tmp/wifimesh_state.json';
+
+let band = ARGV[0] || 'all';
+if (band != 'all' && band != '2g' && band != '5g')
+	band = 'all';
+
+// Check active lock (avoid overlapping scans unless stale > 35s)
+let lockRaw = readfile(LOCK_FILE);
+if (lockRaw) {
+	let lockTs = int(lockRaw);
+	if (lockTs > 0 && (time() - lockTs) < 35)
+		exit(0);
+}
+writefile(LOCK_FILE, '' + time());
+
+function writeScanState(obj) {
+	writefile(SCAN_TMP, sprintf('%J', obj));
+	rename(SCAN_TMP, SCAN_FILE);
+}
+
+function buildMeshHints(uciCtx) {
+	let cfg = proto.loadMeshConfig(uciCtx);
+	let ssidSet = {};
+	let bssidSet = {};
+
+	for (let s in [cfg.main.mesh_id, cfg.wifi.ssid, cfg.wifi.ssid_2g, cfg.wifi.ssid_5g, cfg.backhaul.bh_ssid]) {
+		if (s && s != '')
+			ssidSet[lc(s)] = true;
+	}
+
+	let stRaw = readfile(STATE_FILE);
+	if (stRaw) {
+		try {
+			let st = json(stRaw);
+			for (let r in (st?.local?.radios || [])) {
+				if (r.ssid) ssidSet[lc(r.ssid)] = true;
+			}
+			for (let p in (st?.peers || [])) {
+				for (let r in (p.radios || [])) {
+					if (r.bssid) bssidSet[uc(r.bssid)] = true;
+					if (r.ssid) ssidSet[lc(r.ssid)] = true;
+				}
+			}
+		} catch (e) {}
+	}
+
+	return { ssid_set: ssidSet, bssid_set: bssidSet };
+}
+
+let uciCtx = uci.cursor();
+let startedAt = time();
+let targets = drv.getScanTargets(uciCtx, band);
+let meshHints = buildMeshHints(uciCtx);
+
+if (length(targets) == 0) {
+	writeScanState({
+		scanning: false,
+		band: band,
+		progress: 'no_interface',
+		started_at: startedAt,
+		updated_at: time(),
+		results: []
+	});
+	unlink(LOCK_FILE);
+	exit(0);
+}
+
+writeScanState({
+	scanning: true,
+	band: band,
+	progress: 'scanning',
+	started_at: startedAt,
+	updated_at: time(),
+	results: []
+});
+
+// Launch parallel iwinfo scans per target radio
+let jobs = [];
+for (let t in targets) {
+	let outPath = '/tmp/wm_scan_' + t.band + '.txt';
+	let donePath = '/tmp/wm_scan_' + t.band + '.done';
+	unlink(outPath);
+	unlink(donePath);
+	system(sprintf('(/usr/bin/iwinfo %s scan >%s 2>/dev/null; touch %s) &', t.ifname, outPath, donePath));
+	push(jobs, {
+		band: t.band,
+		ifname: t.ifname,
+		outPath: outPath,
+		donePath: donePath,
+		done: false
+	});
+}
+
+let byBssid = {};
+let mergeJobResults = (j) => {
+	let raw = readfile(j.outPath) || '';
+	for (let item in drv.parseIwinfoScan(raw, j.band, meshHints)) {
+		let b = item.bssid;
+		if (!byBssid[b] || item.signal > byBssid[b].signal)
+			byBssid[b] = item;
+	}
+};
+
+let deadline = startedAt + 35;
+while (time() <= deadline) {
+	let newlyDone = false;
+	let allDone = true;
+
+	for (let j in jobs) {
+		if (!j.done) {
+			if (access(j.donePath)) {
+				j.done = true;
+				newlyDone = true;
+				mergeJobResults(j);
+			} else {
+				allDone = false;
+			}
+		}
+	}
+
+	if (allDone)
+		break;
+
+	if (newlyDone) {
+		writeScanState({
+			scanning: true,
+			band: band,
+			progress: 'partial',
+			started_at: startedAt,
+			updated_at: time(),
+			results: drv.sortScanResults(values(byBssid))
+		});
+	}
+
+	system('sleep 1');
+}
+
+// Final sweep for any remaining output
+for (let j in jobs) {
+	if (!j.done && access(j.outPath))
+		mergeJobResults(j);
+	unlink(j.outPath);
+	unlink(j.donePath);
+}
+
+writeScanState({
+	scanning: false,
+	band: band,
+	progress: 'done',
+	started_at: startedAt,
+	updated_at: time(),
+	results: drv.sortScanResults(values(byBssid))
+});
+
+unlink(LOCK_FILE);

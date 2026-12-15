@@ -1,0 +1,41 @@
+name: CI Build & Lint
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-ipk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Validate JavaScript, Shell & Makefile
+        run: |
+          node --check src/www/luci-static/resources/wifimesh/scanner.js
+          node --check src/www/luci-static/resources/view/wifimesh/main.js
+          node --check src/www/luci-static/resources/view/wifimesh/topology.js
+          node --check src/www/luci-static/resources/view/wifimesh/advanced.js
+          sh -n install.sh
+          sh -n src/etc/init.d/wifimesh
+          sh -n src/etc/uci-defaults/99-wifimesh
+          grep -q $'^\t\$(INSTALL_DIR)' Makefile
+
+      - name: Build IPK
+        run: python3 build-ipk.py
+
+      - name: Upload IPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-wifimesh-ipk
+          path: luci-app-wifimesh_*.ipk

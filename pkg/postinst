@@ -1,0 +1,4 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -x /etc/uci-defaults/99-wifimesh ] && /etc/uci-defaults/99-wifimesh && rm -f /etc/uci-defaults/99-wifimesh
+exit 0

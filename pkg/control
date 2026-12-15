@@ -1,0 +1,7 @@
+Package: luci-app-wifimesh
+Version: 2.1.1-1
+Depends: luci-base, rpcd-mod-ucode, ucode, ucode-mod-fs, ucode-mod-log, ucode-mod-socket, ucode-mod-ubus, ucode-mod-uci, ucode-mod-uloop
+Section: luci
+Architecture: all
+Maintainer: Antigravity Mesh
+Description: LuCI WiFi Mesh Manager & Daemon for ImmortalWrt/OpenWrt (supports both mt_wifi and mac80211 drivers)

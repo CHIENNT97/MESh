@@ -1,0 +1,111 @@
+#!/bin/sh
+# First-boot / first-install initialization for luci-app-wifimesh
+# Must NEVER modify /etc/config/wireless or disrupt active WiFi!
+
+uci -q get wifimesh.main >/dev/null || exit 0
+
+gen_hex_key() {
+	hexdump -vn8 -e '8/1 "%02x"' /dev/urandom 2>/dev/null || \
+		head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
+MESH_KEY="$(uci -q get wifimesh.main.mesh_key)"
+if [ -z "$MESH_KEY" ]; then
+	uci set wifimesh.main.mesh_key="123456"
+fi
+
+BH_KEY="$(uci -q get wifimesh.backhaul.bh_key)"
+if [ -z "$BH_KEY" ]; then
+	BH_KEY="$(gen_hex_key)"
+	[ -n "$BH_KEY" ] && uci set wifimesh.backhaul.bh_key="$BH_KEY"
+fi
+
+# Populate initial wifimesh.wifi defaults from existing wireless config only on first init
+INIT_DONE="$(uci -q get wifimesh.main.initialized)"
+if [ "$INIT_DONE" != "1" ]; then
+	. /lib/functions.sh
+	SSID_2G=""
+	SSID_5G=""
+	ENC_MAIN=""
+	KEY_MAIN=""
+	COUNTRY_MAIN=""
+	CH_2G=""
+	HT_2G=""
+	CH_5G=""
+	HT_5G=""
+
+	read_dev() {
+		local sec="$1"
+		local band hwmode channel htmode country
+		config_get band "$sec" band
+		config_get hwmode "$sec" hwmode
+		config_get channel "$sec" channel
+		config_get htmode "$sec" htmode
+		config_get country "$sec" country
+		[ -z "$COUNTRY_MAIN" ] && [ -n "$country" ] && COUNTRY_MAIN="$country"
+		if [ "$band" = "2g" ] || [ "$hwmode" = "11g" ]; then
+			[ -n "$channel" ] && CH_2G="$channel"
+			[ -n "$htmode" ] && HT_2G="$htmode"
+		elif [ "$band" = "5g" ] || [ "$hwmode" = "11a" ]; then
+			[ -n "$channel" ] && CH_5G="$channel"
+			[ -n "$htmode" ] && HT_5G="$htmode"
+		fi
+	}
+
+	read_iface() {
+		local sec="$1"
+		local mode dev ssid enc key band hwmode
+		config_get mode "$sec" mode
+		[ "$mode" = "ap" ] || return
+		config_get dev "$sec" device
+		config_get ssid "$sec" ssid
+		config_get enc "$sec" encryption
+		config_get key "$sec" key
+		config_get band "$dev" band
+		config_get hwmode "$dev" hwmode
+		if [ "$band" = "5g" ] || [ "$hwmode" = "11a" ]; then
+			[ -z "$SSID_5G" ] && [ -n "$ssid" ] && SSID_5G="$ssid"
+			if [ -n "$enc" ] && [ -z "$ENC_MAIN" ]; then ENC_MAIN="$enc"; fi
+			if [ -n "$key" ] && [ -z "$KEY_MAIN" ]; then KEY_MAIN="$key"; fi
+		else
+			[ -z "$SSID_2G" ] && [ -n "$ssid" ] && SSID_2G="$ssid"
+			if [ -n "$enc" ] && [ -z "$ENC_MAIN" ]; then ENC_MAIN="$enc"; fi
+			if [ -n "$key" ] && [ -z "$KEY_MAIN" ]; then KEY_MAIN="$key"; fi
+		fi
+	}
+
+	config_load wireless
+	config_foreach read_dev wifi-device
+	config_foreach read_iface wifi-iface
+
+	if [ -n "$SSID_5G" ] && [ -n "$SSID_2G" ] && [ "$SSID_5G" = "$SSID_2G" ]; then
+		uci set wifimesh.wifi.unified_ssid='1'
+		uci set wifimesh.wifi.ssid="$SSID_5G"
+		uci set wifimesh.wifi.ssid_2g="$SSID_2G"
+		uci set wifimesh.wifi.ssid_5g="$SSID_5G"
+	elif [ -n "$SSID_5G" ] || [ -n "$SSID_2G" ]; then
+		uci set wifimesh.wifi.unified_ssid='0'
+		[ -n "$SSID_2G" ] && uci set wifimesh.wifi.ssid_2g="$SSID_2G"
+		[ -n "$SSID_5G" ] && uci set wifimesh.wifi.ssid_5g="$SSID_5G"
+		[ -n "$SSID_5G" ] && uci set wifimesh.wifi.ssid="$SSID_5G"
+	fi
+
+	[ -n "$ENC_MAIN" ] && uci set wifimesh.wifi.encryption="$ENC_MAIN"
+	[ -n "$KEY_MAIN" ] && uci set wifimesh.wifi.key="$KEY_MAIN"
+	[ -n "$COUNTRY_MAIN" ] && uci set wifimesh.wifi.country="$COUNTRY_MAIN"
+	[ -n "$CH_2G" ] && uci set wifimesh.wifi.channel_2g="$CH_2G"
+	[ -n "$HT_2G" ] && uci set wifimesh.wifi.htmode_2g="$HT_2G"
+	[ -n "$CH_5G" ] && uci set wifimesh.wifi.channel_5g="$CH_5G"
+	[ -n "$HT_5G" ] && uci set wifimesh.wifi.htmode_5g="$HT_5G"
+
+	uci set wifimesh.main.initialized='1'
+fi
+
+uci commit wifimesh
+
+/etc/init.d/wifimesh enable >/dev/null 2>&1
+/etc/init.d/wifimesh restart >/dev/null 2>&1
+/etc/init.d/rpcd restart >/dev/null 2>&1
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null
+
+exit 0

@@ -1,0 +1,577 @@
+'use strict';
+
+import { readfile, writefile, rename, popen, glob } from 'fs';
+import * as uci from 'uci';
+import * as ubus from 'ubus';
+import * as drv from '/usr/lib/wifimesh/driver.uc';
+import * as proto from '/usr/lib/wifimesh/proto.uc';
+
+const STATE_FILE = '/tmp/wifimesh_state.json';
+const SCAN_FILE  = '/tmp/wifimesh_scan.json';
+const SCAN_TMP   = '/tmp/wifimesh_scan.json.tmp';
+
+function isDaemonRunning() {
+	let files = glob('/proc/[0-9]*/cmdline');
+	if (!files)
+		return false;
+	for (let f in files) {
+		let cmd = readfile(f);
+		if (cmd && index(cmd, '/usr/sbin/wifimeshd') >= 0)
+			return true;
+	}
+	return false;
+}
+
+function readStateSnapshot(uciCtx, ubusConn, cfg) {
+	let now = time();
+	let raw = readfile(STATE_FILE);
+	if (raw) {
+		try {
+			let st = json(raw);
+			if (st && st.local && (now - int(st.updated_at ?? 0)) <= 30) {
+				// Refresh online flag relative to current time
+				for (let p in (st.peers || [])) {
+					p.online = ((now - int(p.last_seen ?? 0)) <= 35);
+				}
+				return st;
+			}
+		} catch (e) {}
+	}
+
+	let drvInfo = drv.detectDriver(uciCtx);
+	let lan = drv.getLanInfo(ubusConn);
+	return {
+		updated_at: now,
+		local: {
+			node_id: lan.node_id,
+			hostname: lan.hostname,
+			model: lan.model,
+			ip: lan.ip,
+			broadcast: lan.broadcast,
+			role: cfg.main.role,
+			mesh_id: cfg.main.mesh_id,
+			driver: drvInfo.type,
+			config_version: cfg.main.config_version,
+			uptime: lan.uptime,
+			load: lan.load,
+			mem_total_mb: lan.mem_total_mb,
+			mem_used_pct: lan.mem_used_pct,
+			backhaul: { type: 'none', iface: '', link_speed: 0 },
+			radios: [],
+			clients: [],
+			ts: now
+		},
+		peers: []
+	};
+}
+
+function pushProfileToPeers(cfg, state) {
+	let payload = proto.buildProfilePayload(cfg);
+	let results = [];
+	for (let p in (state.peers || [])) {
+		let targetIp = p.peer_ip || p.ip;
+		if (!p.online || !targetIp) {
+			push(results, {
+				node_id: p.node_id,
+				hostname: p.hostname,
+				ip: targetIp || '',
+				ok: false,
+				error: 'Node offline'
+			});
+			continue;
+		}
+		if (p.role == 'controller')
+			continue;
+		let res = proto.tcpRequest(targetIp, cfg.main.tcp_port, cfg.main.mesh_id, cfg.main.mesh_key, 'APPLY_PROFILE', payload, 3500);
+		push(results, {
+			node_id: p.node_id,
+			hostname: p.hostname,
+			ip: targetIp,
+			ok: !!(res && res.ok),
+			error: res?.error || ''
+		});
+	}
+	return results;
+}
+
+const methods = {
+	getStatus: {
+		call: function() {
+			let uciCtx = uci.cursor();
+			let ubusConn = ubus.connect();
+			let cfg = proto.loadMeshConfig(uciCtx);
+			let running = isDaemonRunning();
+			let state = readStateSnapshot(uciCtx, ubusConn, cfg);
+
+			let local = state.local || {};
+			let peers = state.peers || [];
+			let allClients = [];
+
+			for (let c in (local.clients || [])) {
+				push(allClients, {
+					mac: c.mac,
+					ip: c.ip,
+					hostname: c.hostname,
+					ifname: c.ifname,
+					band: c.band,
+					ssid: c.ssid,
+					signal: c.signal,
+					tx_rate_mbps: c.tx_rate_mbps,
+					rx_rate_mbps: c.rx_rate_mbps,
+					connected_time: c.connected_time,
+					he: c.he,
+					vht: c.vht,
+					node_id: local.node_id,
+					node_hostname: local.hostname,
+					node_ip: local.ip,
+					node_role: local.role,
+					is_local: true
+				});
+			}
+
+			let onlineNodes = 1;
+			for (let p in peers) {
+				if (p.online) {
+					onlineNodes++;
+					for (let c in (p.clients || [])) {
+						push(allClients, {
+							mac: c.mac,
+							ip: c.ip,
+							hostname: c.hostname,
+							ifname: c.ifname,
+							band: c.band,
+							ssid: c.ssid,
+							signal: c.signal,
+							tx_rate_mbps: c.tx_rate_mbps,
+							rx_rate_mbps: c.rx_rate_mbps,
+							connected_time: c.connected_time,
+							he: c.he,
+							vht: c.vht,
+							node_id: p.node_id,
+							node_hostname: p.hostname,
+							node_ip: p.peer_ip || p.ip,
+							node_role: p.role,
+							is_local: false
+						});
+					}
+				}
+			}
+
+			return {
+				running: running,
+				updated_at: state.updated_at,
+				local: local,
+				peers: peers,
+				all_clients: allClients,
+				config: cfg,
+				summary: {
+					online_nodes: onlineNodes,
+					total_nodes: 1 + length(peers),
+					total_clients: length(allClients),
+					roaming_kvr: {
+						k: cfg.roaming.ieee80211k == '1',
+						v: cfg.roaming.ieee80211v == '1',
+						r: cfg.roaming.ieee80211r == '1',
+						band_steering: cfg.roaming.band_steering == '1'
+					}
+				}
+			};
+		}
+	},
+
+	scanWifi: {
+		args: { band: '5g' },
+		call: function(req) {
+			let uciCtx = uci.cursor();
+			let band = req.args?.band || '5g';
+			let results = drv.scanWifiCli(uciCtx, band);
+			return { results: results };
+		}
+	},
+
+	startScan: {
+		args: { band: 'all' },
+		call: function(req) {
+			let band = req.args?.band || 'all';
+			if (band != 'all' && band != '2g' && band != '5g')
+				band = 'all';
+
+			let now = time();
+			let initState = {
+				scanning: true,
+				band: band,
+				progress: 'starting',
+				started_at: now,
+				updated_at: now,
+				results: []
+			};
+			writefile(SCAN_TMP, sprintf('%J', initState));
+			rename(SCAN_TMP, SCAN_FILE);
+
+			system(sprintf('/usr/bin/ucode /usr/libexec/wifimesh-scan %s >/dev/null 2>&1 &', band));
+			return { ok: true, scanning: true, band: band };
+		}
+	},
+
+	getScanResult: {
+		call: function() {
+			let raw = readfile(SCAN_FILE);
+			if (!raw) {
+				return {
+					scanning: false,
+					band: 'all',
+					progress: 'idle',
+					updated_at: 0,
+					results: []
+				};
+			}
+			try {
+				let st = json(raw);
+				let now = time();
+				if (st.scanning && (now - int(st.started_at ?? st.updated_at ?? 0)) > 45) {
+					st.scanning = false;
+					st.progress = 'timeout';
+				}
+				return st;
+			} catch (e) {
+				return {
+					scanning: false,
+					band: 'all',
+					progress: 'error',
+					updated_at: 0,
+					results: []
+				};
+			}
+		}
+	},
+
+	connectWirelessMesh: {
+		args: { ssid: '', bssid: '', band: '5g', channel: '', encryption: 'psk2', key: '', mesh_key: '', set_agent: true, bridge_mode: true },
+		call: function(req) {
+			let a = req.args || {};
+			let ssid = '' + (a.ssid ?? '');
+			let bssid = uc('' + (a.bssid ?? ''));
+			let band = (a.band == '2g' || a.band == '5g') ? a.band : '5g';
+			let chStr = '' + (a.channel ?? '');
+			let chInt = int(chStr);
+			let enc = a.encryption || 'psk2';
+			if (enc != 'none' && enc != 'psk2' && enc != 'sae-mixed' && enc != 'sae')
+				enc = 'psk2';
+			let key = '' + (a.key ?? '');
+			let meshKey = '' + (a.mesh_key ?? '');
+
+			if (ssid == '')
+				return { ok: false, error: 'Thiếu tên WiFi (SSID) đích' };
+			if (enc != 'none' && length(key) < 8)
+				return { ok: false, error: 'Mật khẩu WiFi phải có ít nhất 8 ký tự' };
+			if (bssid != '' && match(bssid, /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/) == null)
+				bssid = '';
+
+			let uciCtx = uci.cursor();
+			uciCtx.load('wifimesh');
+			uciCtx.set('wifimesh', 'main', 'enabled', '1');
+			if (a.set_agent !== false)
+				uciCtx.set('wifimesh', 'main', 'role', 'agent');
+			if (meshKey != '')
+				uciCtx.set('wifimesh', 'main', 'mesh_key', meshKey);
+
+			uciCtx.set('wifimesh', 'backhaul', 'mode', 'wireless');
+			uciCtx.set('wifimesh', 'backhaul', 'band', band);
+			uciCtx.set('wifimesh', 'backhaul', 'ssid', ssid);
+			if (bssid != '')
+				uciCtx.set('wifimesh', 'backhaul', 'bssid', bssid);
+			else
+				uciCtx.delete('wifimesh', 'backhaul', 'bssid');
+			if (chInt > 0)
+				uciCtx.set('wifimesh', 'backhaul', 'channel', '' + chInt);
+			else
+				uciCtx.delete('wifimesh', 'backhaul', 'channel');
+			uciCtx.set('wifimesh', 'backhaul', 'encryption', enc);
+			if (enc != 'none')
+				uciCtx.set('wifimesh', 'backhaul', 'key', key);
+			else
+				uciCtx.delete('wifimesh', 'backhaul', 'key');
+			uciCtx.set('wifimesh', 'backhaul', 'agent_bridge_mode', (a.bridge_mode === false) ? '0' : '1');
+			uciCtx.commit('wifimesh');
+
+			let cfg = proto.loadMeshConfig(uciCtx);
+			let applyRes = drv.applyMeshConfig({
+				role: cfg.main.role,
+				wifi: cfg.wifi,
+				backhaul: cfg.backhaul,
+				roaming: cfg.roaming
+			}, uciCtx);
+
+			return {
+				ok: !!(applyRes && applyRes.ok),
+				driver: applyRes?.driver || '',
+				role: cfg.main.role,
+				band: band,
+				ssid: ssid
+			};
+		}
+	},
+
+	quickSetupController: {
+		args: { ssid: '', unified_ssid: true, ssid_2g: '', ssid_5g: '', encryption: 'psk2', key: '', mesh_key: '123456', roaming_auto: true },
+		call: function(req) {
+			let a = req.args || {};
+			let unified = (a.unified_ssid !== false);
+			let ssid = '' + (a.ssid ?? '');
+			let ssid2g = '' + (a.ssid_2g ?? '');
+			let ssid5g = '' + (a.ssid_5g ?? '');
+			let enc = a.encryption || 'psk2';
+			if (enc != 'none' && enc != 'psk2' && enc != 'sae-mixed' && enc != 'sae')
+				enc = 'psk2';
+			let key = '' + (a.key ?? '');
+			let meshKey = '' + (a.mesh_key ?? '');
+			let roamOn = (a.roaming_auto !== false) ? '1' : '0';
+
+			if (unified && ssid == '')
+				return { ok: false, error: 'Vui lòng nhập Tên WiFi Mesh' };
+			if (!unified && (ssid2g == '' || ssid5g == ''))
+				return { ok: false, error: 'Vui lòng nhập đầy đủ Tên WiFi 2.4G và 5G' };
+			if (enc != 'none' && length(key) < 8)
+				return { ok: false, error: 'Mật khẩu WiFi phải có ít nhất 8 ký tự' };
+			if (length(meshKey) < 4)
+				return { ok: false, error: 'Mã ghép Mesh (PIN) cần tối thiểu 4 ký tự' };
+
+			let uciCtx = uci.cursor();
+			let ubusConn = ubus.connect();
+			uciCtx.load('wifimesh');
+
+			let curVer = int(uciCtx.get('wifimesh', 'main', 'config_version') ?? 1);
+			let nextVer = curVer + 1;
+
+			uciCtx.set('wifimesh', 'main', 'enabled', '1');
+			uciCtx.set('wifimesh', 'main', 'role', 'controller');
+			uciCtx.set('wifimesh', 'main', 'mesh_key', meshKey);
+			uciCtx.set('wifimesh', 'main', 'config_version', '' + nextVer);
+			uciCtx.delete('wifimesh', 'main', 'controller_ip');
+
+			uciCtx.set('wifimesh', 'wifi', 'unified_ssid', unified ? '1' : '0');
+			if (unified) {
+				uciCtx.set('wifimesh', 'wifi', 'ssid', ssid);
+				uciCtx.set('wifimesh', 'wifi', 'ssid_2g', ssid);
+				uciCtx.set('wifimesh', 'wifi', 'ssid_5g', ssid);
+			} else {
+				uciCtx.set('wifimesh', 'wifi', 'ssid', ssid5g);
+				uciCtx.set('wifimesh', 'wifi', 'ssid_2g', ssid2g);
+				uciCtx.set('wifimesh', 'wifi', 'ssid_5g', ssid5g);
+			}
+			uciCtx.set('wifimesh', 'wifi', 'encryption', enc);
+			if (enc != 'none')
+				uciCtx.set('wifimesh', 'wifi', 'key', key);
+			else
+				uciCtx.delete('wifimesh', 'wifi', 'key');
+
+			uciCtx.set('wifimesh', 'backhaul', 'mode', 'ethernet');
+			uciCtx.delete('wifimesh', 'backhaul', 'ssid');
+			uciCtx.delete('wifimesh', 'backhaul', 'bssid');
+			uciCtx.delete('wifimesh', 'backhaul', 'channel');
+
+			uciCtx.set('wifimesh', 'roaming', 'ieee80211r', roamOn);
+			uciCtx.set('wifimesh', 'roaming', 'ieee80211k', roamOn);
+			uciCtx.set('wifimesh', 'roaming', 'ieee80211v', roamOn);
+			uciCtx.set('wifimesh', 'roaming', 'band_steering', roamOn);
+
+			uciCtx.commit('wifimesh');
+
+			let cfg = proto.loadMeshConfig(uciCtx);
+			let applyRes = drv.applyMeshConfig({
+				role: 'controller',
+				wifi: cfg.wifi,
+				backhaul: cfg.backhaul,
+				roaming: cfg.roaming
+			}, uciCtx);
+
+			let state = readStateSnapshot(uciCtx, ubusConn, cfg);
+			let syncedNodes = pushProfileToPeers(cfg, state);
+
+			return {
+				ok: !!(applyRes && applyRes.ok),
+				config_version: nextVer,
+				driver: applyRes?.driver || '',
+				synced_nodes: syncedNodes
+			};
+		}
+	},
+
+	quickSetupAgentWired: {
+		args: { mesh_key: '123456', controller_ip: '', bridge_mode: true },
+		call: function(req) {
+			let a = req.args || {};
+			let meshKey = '' + (a.mesh_key ?? '');
+			let ctrlIp = '' + (a.controller_ip ?? '');
+			let bridge = (a.bridge_mode === false) ? '0' : '1';
+
+			if (length(meshKey) < 4)
+				return { ok: false, error: 'Mã ghép Mesh (PIN) cần tối thiểu 4 ký tự' };
+
+			let uciCtx = uci.cursor();
+			uciCtx.load('wifimesh');
+			uciCtx.set('wifimesh', 'main', 'enabled', '1');
+			uciCtx.set('wifimesh', 'main', 'role', 'agent');
+			uciCtx.set('wifimesh', 'main', 'mesh_key', meshKey);
+			uciCtx.set('wifimesh', 'main', 'auto_sync', '1');
+			if (ctrlIp != '')
+				uciCtx.set('wifimesh', 'main', 'controller_ip', ctrlIp);
+			else
+				uciCtx.delete('wifimesh', 'main', 'controller_ip');
+
+			uciCtx.set('wifimesh', 'backhaul', 'mode', 'ethernet');
+			uciCtx.set('wifimesh', 'backhaul', 'agent_bridge_mode', bridge);
+			uciCtx.delete('wifimesh', 'backhaul', 'ssid');
+			uciCtx.delete('wifimesh', 'backhaul', 'bssid');
+			uciCtx.delete('wifimesh', 'backhaul', 'channel');
+			uciCtx.commit('wifimesh');
+
+			let cfg = proto.loadMeshConfig(uciCtx);
+			let applyRes = drv.applyMeshConfig({
+				role: 'agent',
+				wifi: cfg.wifi,
+				backhaul: cfg.backhaul,
+				roaming: cfg.roaming
+			}, uciCtx);
+
+			return {
+				ok: !!(applyRes && applyRes.ok),
+				role: 'agent',
+				mode: 'ethernet',
+				driver: applyRes?.driver || ''
+			};
+		}
+	},
+
+	applyConfig: {
+		call: function() {
+			let uciCtx = uci.cursor();
+			let ubusConn = ubus.connect();
+			let cfg = proto.loadMeshConfig(uciCtx);
+
+			if (cfg.main.role == 'controller') {
+				let nextVer = cfg.main.config_version + 1;
+				uciCtx.set('wifimesh', 'main', 'config_version', '' + nextVer);
+				uciCtx.commit('wifimesh');
+				cfg.main.config_version = nextVer;
+			}
+
+			let applyRes = drv.applyMeshConfig({
+				role: cfg.main.role,
+				wifi: cfg.wifi,
+				backhaul: cfg.backhaul,
+				roaming: cfg.roaming
+			}, uciCtx);
+
+			let syncedNodes = [];
+			if (cfg.main.role == 'controller') {
+				let state = readStateSnapshot(uciCtx, ubusConn, cfg);
+				syncedNodes = pushProfileToPeers(cfg, state);
+			}
+
+			return {
+				ok: !!(applyRes && applyRes.ok),
+				config_version: cfg.main.config_version,
+				driver: applyRes?.driver || '',
+				synced_nodes: syncedNodes
+			};
+		}
+	},
+
+	syncAllNodes: {
+		call: function() {
+			let uciCtx = uci.cursor();
+			let ubusConn = ubus.connect();
+			let cfg = proto.loadMeshConfig(uciCtx);
+			if (cfg.main.role != 'controller')
+				return { ok: false, error: 'Only Controller can push config to all nodes' };
+
+			let state = readStateSnapshot(uciCtx, ubusConn, cfg);
+			let syncedNodes = pushProfileToPeers(cfg, state);
+			return {
+				ok: true,
+				config_version: cfg.main.config_version,
+				synced_nodes: syncedNodes
+			};
+		}
+	},
+
+	nodeAction: {
+		args: { ip: '', action: '' },
+		call: function(req) {
+			let ip = req.args?.ip || '';
+			let act = req.args?.action || '';
+			let uciCtx = uci.cursor();
+			let cfg = proto.loadMeshConfig(uciCtx);
+
+			if (!ip)
+				return { ok: false, error: 'Missing node IP' };
+
+			if (act == 'ping') {
+				return proto.tcpRequest(ip, cfg.main.tcp_port, cfg.main.mesh_id, cfg.main.mesh_key, 'PING', {}, 2500);
+			} else if (act == 'sync') {
+				let payload = proto.buildProfilePayload(cfg);
+				return proto.tcpRequest(ip, cfg.main.tcp_port, cfg.main.mesh_id, cfg.main.mesh_key, 'APPLY_PROFILE', payload, 3500);
+			} else if (act == 'reboot') {
+				return proto.tcpRequest(ip, cfg.main.tcp_port, cfg.main.mesh_id, cfg.main.mesh_key, 'REBOOT', {}, 2500);
+			}
+
+			return { ok: false, error: 'Unknown action: ' + act };
+		}
+	},
+
+	kickClient: {
+		args: { ip: '', local: true, ifname: '', mac: '' },
+		call: function(req) {
+			let args = req.args || {};
+			let uciCtx = uci.cursor();
+			let ubusConn = ubus.connect();
+			let cfg = proto.loadMeshConfig(uciCtx);
+			let state = readStateSnapshot(uciCtx, ubusConn, cfg);
+
+			let neighborBssids = [];
+			for (let p in (state.peers || [])) {
+				if (p.online) {
+					for (let r in (p.radios || [])) {
+						if (r.bssid) push(neighborBssids, r.bssid);
+					}
+				}
+			}
+
+			if (args.local) {
+				let drvInfo = drv.detectDriver(uciCtx);
+				return drv.kickClient(ubusConn, drvInfo.type, args.ifname, args.mac, neighborBssids);
+			}
+
+			if (!args.ip)
+				return { ok: false, error: 'Missing remote node IP' };
+
+			return proto.tcpRequest(args.ip, cfg.main.tcp_port, cfg.main.mesh_id, cfg.main.mesh_key, 'KICK_CLIENT', {
+				ifname: args.ifname,
+				mac: args.mac,
+				neighbors: neighborBssids
+			}, 2500);
+		}
+	},
+
+	getLogs: {
+		call: function() {
+			let fd = popen('logread | grep -i wifimesh | tail -n 100 2>/dev/null', 'r');
+			let out = '';
+			if (fd) {
+				out = fd.read('all') || '';
+				fd.close();
+			}
+			return { logs: out };
+		}
+	},
+
+	restartService: {
+		call: function() {
+			let rc = system('/etc/init.d/wifimesh restart >/dev/null 2>&1');
+			return { ok: rc == 0 };
+		}
+	}
+};
+
+return { 'luci.wifimesh': methods };

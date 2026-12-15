@@ -1,0 +1,366 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { writefile, rename } from 'fs';
+import * as uci from 'uci';
+import * as ubus from 'ubus';
+import * as sock from 'socket';
+import * as uloop from 'uloop';
+import * as log from 'log';
+import { sign_packet, verify_packet } from '/usr/lib/wifimesh/crypto.uc';
+import * as drv from '/usr/lib/wifimesh/driver.uc';
+import * as proto from '/usr/lib/wifimesh/proto.uc';
+
+const STATE_FILE = '/tmp/wifimesh_state.json';
+const STATE_TMP  = '/tmp/wifimesh_state.json.tmp';
+
+let uciCtx = uci.cursor();
+let ubusConn = ubus.connect();
+
+if (!ubusConn) {
+	log.syslog(log.LOG_ERR, 'wifimeshd: failed to connect to ubus');
+}
+
+let cfg = proto.loadMeshConfig(uciCtx);
+let peers = {};
+let weakCounts = {};
+let lastAutoSyncVersion = 0;
+let localSnapshot = {};
+let udpSock = null;
+let tcpSock = null;
+
+function logMsg(msg) {
+	log.syslog(log.LOG_INFO, 'wifimesh: ' + msg);
+}
+
+function writeState() {
+	let now = time();
+	let peerList = [];
+	for (let nid, p in peers) {
+		p.online = ((now - p.last_seen) <= 35);
+		push(peerList, p);
+	}
+	sort(peerList, (a, b) => (a.role == 'controller' ? -1 : 1) - (b.role == 'controller' ? -1 : 1));
+
+	let state = {
+		updated_at: now,
+		local: localSnapshot,
+		peers: peerList
+	};
+	writefile(STATE_TMP, sprintf('%J', state));
+	rename(STATE_TMP, STATE_FILE);
+}
+
+function collectLocalTelemetry() {
+	cfg = proto.loadMeshConfig(uciCtx);
+	if (!ubusConn)
+		ubusConn = ubus.connect();
+
+	let drvInfo = drv.detectDriver(uciCtx);
+	let lan = drv.getLanInfo(ubusConn);
+	let rf = drv.collectRadiosAndClients(ubusConn, cfg.main.role);
+
+	localSnapshot = {
+		node_id: lan.node_id,
+		hostname: lan.hostname,
+		model: lan.model,
+		ip: lan.ip,
+		broadcast: lan.broadcast,
+		role: cfg.main.role,
+		mesh_id: cfg.main.mesh_id,
+		driver: drvInfo.type,
+		config_version: cfg.main.config_version,
+		uptime: lan.uptime,
+		load: lan.load,
+		mem_total_mb: lan.mem_total_mb,
+		mem_used_pct: lan.mem_used_pct,
+		backhaul: rf.backhaul,
+		radios: rf.radios,
+		clients: rf.clients,
+		ts: time()
+	};
+	return localSnapshot;
+}
+
+function sendHeartbeat() {
+	if (!udpSock || !localSnapshot.node_id)
+		return;
+
+	let payloadJson = sprintf('%J', localSnapshot);
+	let sig = sign_packet(cfg.main.mesh_key, cfg.main.mesh_id + '|' + payloadJson);
+	let packet = sprintf('%J', {
+		mesh_id: cfg.main.mesh_id,
+		payload_json: payloadJson,
+		sig: sig
+	});
+
+	let bcast = localSnapshot.broadcast || '255.255.255.255';
+	let port = cfg.main.udp_port;
+	udpSock.send(packet, 0, { address: bcast, port: port });
+
+	// Unicast fallback to configured controller IP (helpful across routed VLANs)
+	let ctrlIp = cfg.main.controller_ip;
+	if (cfg.main.role == 'agent' && ctrlIp && ctrlIp != '' && ctrlIp != bcast && ctrlIp != localSnapshot.ip) {
+		udpSock.send(packet, 0, { address: ctrlIp, port: port });
+	}
+}
+
+function tryAutoSyncFromController(ctrlIp, remoteVersion) {
+	if (lastAutoSyncVersion == remoteVersion)
+		return;
+	lastAutoSyncVersion = remoteVersion;
+	logMsg(sprintf('auto-syncing profile v%d from Controller %s', remoteVersion, ctrlIp));
+
+	let res = proto.tcpRequest(ctrlIp, cfg.main.tcp_port, cfg.main.mesh_id, cfg.main.mesh_key, 'GET_PROFILE', {}, 3000);
+	if (res && res.ok && res.profile) {
+		proto.saveAppliedProfile(res.profile, uciCtx);
+		cfg = proto.loadMeshConfig(uciCtx);
+		let fullProfile = {
+			role: cfg.main.role,
+			wifi: cfg.wifi,
+			backhaul: cfg.backhaul,
+			roaming: cfg.roaming
+		};
+		drv.applyMeshConfig(fullProfile, uciCtx);
+		logMsg(sprintf('applied synced profile v%d from %s', remoteVersion, ctrlIp));
+	} else {
+		logMsg(sprintf('auto-sync failed from %s: %s', ctrlIp, res?.error || 'unknown'));
+	}
+}
+
+function onUdpReadable() {
+	let msg = udpSock.recvmsg(16384, 0, 0);
+	if (!msg || !msg.data)
+		return;
+
+	let frame = null;
+	try {
+		frame = json(msg.data);
+	} catch (e) {
+		return;
+	}
+
+	if (!frame || frame.mesh_id != cfg.main.mesh_id || type(frame.payload_json) != 'string')
+		return;
+
+	if (!verify_packet(cfg.main.mesh_key, frame.mesh_id + '|' + frame.payload_json, frame.sig))
+		return;
+
+	let p = null;
+	try {
+		p = json(frame.payload_json);
+	} catch (e) {
+		return;
+	}
+
+	if (!p || !p.node_id || p.node_id == localSnapshot.node_id)
+		return;
+
+	let srcIp = msg.address?.address || p.ip || '';
+	p.ip = p.ip || srcIp;
+	p.peer_ip = srcIp;
+	p.last_seen = time();
+	p.online = true;
+	peers[p.node_id] = p;
+
+	if (cfg.main.role == 'agent' && p.role == 'controller' && srcIp != '') {
+		if (cfg.main.controller_ip == '') {
+			uciCtx.set('wifimesh', 'main', 'controller_ip', srcIp);
+			uciCtx.commit('wifimesh');
+			cfg.main.controller_ip = srcIp;
+		}
+		if (cfg.main.auto_sync == '1' && int(p.config_version ?? 0) > cfg.main.config_version) {
+			tryAutoSyncFromController(srcIp, int(p.config_version));
+		}
+	}
+
+	writeState();
+}
+
+function handleControlCommand(cmd, data) {
+	cfg = proto.loadMeshConfig(uciCtx);
+
+	if (cmd == 'PING') {
+		return {
+			ok: true,
+			node_id: localSnapshot.node_id,
+			hostname: localSnapshot.hostname,
+			role: cfg.main.role,
+			driver: localSnapshot.driver,
+			config_version: cfg.main.config_version,
+			uptime: localSnapshot.uptime
+		};
+	}
+
+	if (cmd == 'GET_PROFILE') {
+		if (cfg.main.role != 'controller')
+			return { ok: false, error: 'Node is not Controller' };
+		return {
+			ok: true,
+			profile: proto.buildProfilePayload(cfg)
+		};
+	}
+
+	if (cmd == 'APPLY_PROFILE') {
+		if (!data || type(data) != 'object')
+			return { ok: false, error: 'Missing profile data' };
+		proto.saveAppliedProfile(data, uciCtx);
+		cfg = proto.loadMeshConfig(uciCtx);
+		let fullProfile = {
+			role: cfg.main.role,
+			wifi: cfg.wifi,
+			backhaul: cfg.backhaul,
+			roaming: cfg.roaming
+		};
+		let res = drv.applyMeshConfig(fullProfile, uciCtx);
+		logMsg(sprintf('applied profile v%d via TCP sync (driver=%s)', cfg.main.config_version, res.driver));
+		return {
+			ok: true,
+			applied_version: cfg.main.config_version,
+			driver: res.driver
+		};
+	}
+
+	if (cmd == 'KICK_CLIENT') {
+		let res = drv.kickClient(ubusConn, localSnapshot.driver, data.ifname, data.mac, data.neighbors);
+		logMsg(sprintf('kick/steer client %s on %s -> %s', data.mac || '', data.ifname || '', res.ok ? 'ok' : (res.error || 'fail')));
+		return res;
+	}
+
+	if (cmd == 'REBOOT') {
+		logMsg('remote reboot requested by Mesh Controller');
+		system('(sleep 2; reboot) >/dev/null 2>&1 &');
+		return { ok: true };
+	}
+
+	return { ok: false, error: 'Unknown command: ' + cmd };
+}
+
+function onTcpAccept() {
+	let client = tcpSock.accept();
+	if (!client)
+		return;
+
+	let buf = '';
+	let p = sock.poll(1500, [ client, sock.POLLIN ]);
+	if (p && length(p) > 0) {
+		while (length(buf) < 32768) {
+			let chunk = client.recv(4096, 0);
+			if (!chunk || length(chunk) == 0)
+				break;
+			buf += chunk;
+			if (index(buf, '\n') >= 0)
+				break;
+		}
+	}
+
+	let resp = { ok: false, error: 'Empty request' };
+	if (length(buf) > 0) {
+		let line = split(buf, '\n')[0];
+		try {
+			let frame = json(line);
+			let v = proto.verifySignedControlFrame(frame, cfg.main.mesh_id, cfg.main.mesh_key);
+			if (v.ok)
+				resp = handleControlCommand(v.cmd, v.data);
+			else
+				resp = { ok: false, error: v.error };
+		} catch (e) {
+			resp = { ok: false, error: 'Invalid JSON request' };
+		}
+	}
+
+	client.send(sprintf('%J\n', resp), 0);
+	client.close();
+}
+
+function runRssiWatchdog() {
+	let kickRssi = int(cfg.roaming.kick_rssi ?? 0);
+	if (kickRssi >= 0)
+		return;
+
+	let now = time();
+	let onlinePeers = 0;
+	let neighborBssids = [];
+	for (let nid, p in peers) {
+		if ((now - p.last_seen) <= 35) {
+			onlinePeers++;
+			for (let r in (p.radios || [])) {
+				if (r.bssid)
+					push(neighborBssids, r.bssid);
+			}
+		}
+	}
+
+	if (cfg.roaming.single_node_guard == '1' && onlinePeers == 0)
+		return;
+
+	let activeMacs = {};
+	for (let c in (localSnapshot.clients || [])) {
+		activeMacs[c.mac] = true;
+		if (c.signal > -120 && c.signal < kickRssi) {
+			weakCounts[c.mac] = (weakCounts[c.mac] ?? 0) + 1;
+			if (weakCounts[c.mac] >= 3) {
+				weakCounts[c.mac] = 0;
+				let res = drv.kickClient(ubusConn, localSnapshot.driver, c.ifname, c.mac, neighborBssids);
+				logMsg(sprintf('roaming steer %s (RSSI %d dBm < %d dBm) via %s: %s',
+					c.mac, c.signal, kickRssi, res.method || 'none', res.ok ? 'ok' : 'fail'));
+			}
+		} else {
+			weakCounts[c.mac] = 0;
+		}
+	}
+
+	for (let mac, cnt in weakCounts) {
+		if (!activeMacs[mac])
+			delete weakCounts[mac];
+	}
+}
+
+function onTick() {
+	let now = time();
+	for (let nid, p in peers) {
+		if ((now - p.last_seen) > 300)
+			delete peers[nid];
+	}
+
+	collectLocalTelemetry();
+	sendHeartbeat();
+	runRssiWatchdog();
+	writeState();
+}
+
+// Initialize sockets & uloop
+uloop.init();
+
+udpSock = sock.create(sock.AF_INET, sock.SOCK_DGRAM);
+if (udpSock) {
+	udpSock.setopt(sock.SOL_SOCKET, sock.SO_REUSEADDR, true);
+	udpSock.setopt(sock.SOL_SOCKET, sock.SO_BROADCAST, true);
+	if (udpSock.bind({ address: '0.0.0.0', port: cfg.main.udp_port })) {
+		uloop.handle(udpSock, onUdpReadable, uloop.ULOOP_READ);
+	} else {
+		logMsg('failed to bind UDP port ' + cfg.main.udp_port + ': ' + sock.error());
+	}
+}
+
+tcpSock = sock.create(sock.AF_INET, sock.SOCK_STREAM | sock.SOCK_NONBLOCK);
+if (tcpSock) {
+	tcpSock.setopt(sock.SOL_SOCKET, sock.SO_REUSEADDR, true);
+	if (tcpSock.bind({ address: '0.0.0.0', port: cfg.main.tcp_port }) && tcpSock.listen(16)) {
+		uloop.handle(tcpSock, onTcpAccept, uloop.ULOOP_READ);
+	} else {
+		logMsg('failed to bind TCP port ' + cfg.main.tcp_port + ': ' + sock.error());
+	}
+}
+
+collectLocalTelemetry();
+writeState();
+sendHeartbeat();
+
+let intervalMs = max(3000, (cfg.main.heartbeat_interval || 10) * 1000);
+uloop.interval(intervalMs, onTick);
+
+logMsg(sprintf('started (role=%s, mesh_id=%s, driver=%s, udp=%d, tcp=%d)',
+	cfg.main.role, cfg.main.mesh_id, localSnapshot.driver || 'unknown', cfg.main.udp_port, cfg.main.tcp_port));
+
+uloop.run();
